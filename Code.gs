@@ -1,5 +1,5 @@
 // ============================================================
-//  EOD Waste / Production — Google Apps Script (API version 2, rev 9)
+//  EOD Waste / Production — Google Apps Script (API version 2, rev 10)
 //
 //  Paste into your Google Sheet: Extensions > Apps Script, replace everything, Save.
 //  PINs live in Project Settings > Script properties (never in this code):
@@ -208,12 +208,24 @@ function load_(data) {
   const sh = getSheet_();
   const h = header_(sh);
   const out = { ok: true, date: date, produced: null, waste: null };
-  [['Produced', 'produced'], ['Waste', 'waste']].forEach(function (t) {
-    const row = findRow_(sh, date, t[0]);
-    if (row) out[t[1]] = readRow_(sh, row, h);
-  });
+  // One read of the Type/Date columns finds both rows (newest row wins, like findRow_).
+  const last = sh.getLastRow();
+  const found = {};
+  if (last >= 2) {
+    const vals = sh.getRange(2, COL.type + 1, last - 1, 2).getValues();
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const t = vals[i][0];
+      if ((t === 'Produced' || t === 'Waste') && !found[t] && dateKey_(vals[i][1]) === date) found[t] = i + 2;
+      if (found.Produced && found.Waste) break;
+    }
+  }
+  if (found.Produced) out.produced = readRow_(sh, found.Produced, h);
+  if (found.Waste) out.waste = readRow_(sh, found.Waste, h);
   out.batches = batchesFor_(date);
   out.settings = settings_();
+  // The item list rides along, so the form needs only this one call to be ready.
+  out.items = readItems_();
+  out.itemsVersion = itemsVersion_();
   return out;
 }
 

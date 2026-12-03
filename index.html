@@ -110,7 +110,15 @@ section.group.on h2{color:var(--accent)}
 .status.saved .dot{background:var(--ok)}
 .status.dirty .dot{background:var(--warn)}
 .status.dirty{color:var(--warn);font-weight:600}
-.loading #groups{opacity:.45;pointer-events:none}
+/* Until the day's saved numbers are in, nothing can be typed (and a failed load stays locked). */
+.loading #groups,.loadfail #groups,.saving #groups{opacity:.35;pointer-events:none}
+.loading #notes,.loadfail #notes,.saving #notes{pointer-events:none;opacity:.5}
+.loadnote{display:none;align-items:center;gap:12px;border-radius:12px;padding:14px 16px;background:var(--accent);color:var(--accent-fg);font-weight:700;font-size:1rem;line-height:1.3}
+.loadnote small{display:block;font-weight:500;font-size:.85rem;opacity:.9}
+.loading .loadnote,.saving .loadnote{display:flex}
+.spin{flex:none;width:22px;height:22px;border-radius:50%;border:3px solid currentColor;border-right-color:transparent;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation-duration:2.4s}}
 
 /* ---- Produced = green page, Waste = red page, so the two are hard to mix up ---- */
 :root{--pro:#1f7a4a;--was:#b3261e}
@@ -205,7 +213,7 @@ input[type=date]::-webkit-date-and-time-value{text-align:left}
 }
 </style>
 </head>
-<body>
+<body class="loading">
 <header class="top">
   <div class="wrap">
     <h1 id="title">Production Sheet</h1>
@@ -238,6 +246,7 @@ input[type=date]::-webkit-date-and-time-value{text-align:left}
       <span id="guardText"></span>
       <div class="acts"><button type="button" id="guardSave">Save first</button><button type="button" class="ghost" id="guardDiscard">Discard changes</button></div>
     </div>
+    <div class="loadnote" id="loadNote" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span id="loadNoteText">Loading today's numbers…<small>Wait for the totals to show before entering anything.</small></span></div>
     <div id="loadErr" class="banner warn" hidden role="alert"><span id="loadErrText"></span><div class="acts"><button type="button" id="loadRetry">Try again</button></div></div>
     <div id="entered" class="banner info" hidden>These waste numbers are already in ClearView. If you change them, the manager will be told to fix ClearView too.</div>
     <p class="note" id="hint"></p>
@@ -281,9 +290,9 @@ input[type=date]::-webkit-date-and-time-value{text-align:left}
   </form>
 </div>
 
-<script src="config.js?v=2026-11-13.2"></script>
-<script src="items.js?v=2026-11-13.2"></script>
-<script src="common.js?v=2026-11-13.2"></script>
+<script src="config.js?v=2026-12-03.1"></script>
+<script src="items.js?v=2026-12-03.1"></script>
+<script src="common.js?v=2026-12-03.1"></script>
 <script>
 // Item list: items.js.  Sheet link + start date: config.js.  Shared helpers: common.js.
 // Item list: the Sheet's Items tab (set on the Manager page). Until it loads, use the last copy
@@ -413,19 +422,6 @@ for (const [title,items] of GROUPS){
 }
 buildForm(GROUPS);
 
-// Fetch the current list from the Sheet; rebuild if it changed. Never while numbers are being typed.
-async function refreshItems(){
-  try{
-    const r=await api("items");
-    if(!r||!r.ok||!Array.isArray(r.items)||!r.items.length)return;
-    const g=fromServerItems(r.items);
-    if(!g.length||JSON.stringify(g)===JSON.stringify(GROUPS))return;
-    if(["produced","waste"].some(m=>loadedDate&&isDirty(m)))return;
-    try{localStorage.setItem(ITEMS_CACHE,JSON.stringify(g))}catch(e){}
-    buildForm(g);render();
-  }catch(e){/* keep the list we have */}
-}
-
 // ---------- counts & summary ----------
 // Both tabs work the same way: staff type what they're ADDING now (minus = correction).
 // The day's totals and the list of entries (batches) come from the Sheet.
@@ -539,25 +535,43 @@ function buildLastMap(m){
 
 // ---------- PIN screen (shared code in common.js) ----------
 showPin = EOD.wirePinGate(pin, async function(){ const r = await api("check"); return !!r.ok; },
-  async function(){ await refreshItems(); loadDay($("date").value || todayStr()); });
+  function(){ loadDay($("date").value || todayStr()); });
 
+// Lock typing while a day loads or after a failed load; inert also blocks the keyboard.
+function setLocked(loading,failed,savingNow){
+  document.body.classList.toggle("loading",!!loading);document.body.classList.toggle("loadfail",!loading&&!!failed);
+  document.body.classList.toggle("saving",!!savingNow);
+  $("loadNoteText").firstChild.textContent=savingNow?"Saving…":"Loading today's numbers…";
+  $("loadNoteText").querySelector("small").textContent=savingNow?"Wait for “saved” before entering the next numbers.":"Wait for the totals to show before entering anything.";
+  const lock=!!(loading||failed||savingNow);
+  for(const id of ["groups","notes"]){const e=$(id);if(lock){e.setAttribute("inert","");}else e.removeAttribute("inert")}
+  if(lock&&document.activeElement&&$("groups").contains(document.activeElement))document.activeElement.blur();
+}
+// Item list that came with the day: rebuild the form only if it changed.
+function applyItems(list){
+  if(!Array.isArray(list)||!list.length)return;
+  const g=fromServerItems(list);
+  if(!g.length||JSON.stringify(g)===JSON.stringify(GROUPS))return;
+  try{localStorage.setItem(ITEMS_CACHE,JSON.stringify(g))}catch(e){}
+  buildForm(g);
+}
 async function loadDay(date){
-  if(!ready){loadedDate=date;applyDay(null);return}
+  if(!ready){loadedDate=date;setLocked(false,false);applyDay(null);return}
   if(!pin.get()){showPin("");return}
   const seq=++loadSeq;
-  document.body.classList.add("loading");loadedDate=null;paintStatus();$("submit").disabled=true;
+  setLocked(true,false);loadedDate=null;paintStatus();$("submit").disabled=true;
   try{
     const data=await api("load",{date});
     if(seq!==loadSeq)return;
     if(!data.ok)throw new Error(data.error||"load failed");
-    loadedDate=date;loadFailed=false;followToday=(date===todayStr());$("loadErr").hidden=true;applySettings(data.settings);applyDay(data);
+    loadedDate=date;loadFailed=false;followToday=(date===todayStr());$("loadErr").hidden=true;applySettings(data.settings);applyItems(data.items);applyDay(data);
   }catch(e){
     if(seq!==loadSeq)return;
     // Never show an empty form as if nothing was saved: saving it would wipe the real numbers.
     loadedDate=date;loadFailed=true;applyDay(null);
     if(!e.pin){$("loadErrText").textContent="Couldn't load what's already saved for "+fmtDate(date)+". Saving is turned off until it loads, so nothing gets overwritten.";$("loadErr").hidden=false}
   }finally{
-    if(seq===loadSeq){document.body.classList.remove("loading");$("submit").disabled=loadFailed;paintStatus()}
+    if(seq===loadSeq){setLocked(false,loadFailed);$("submit").disabled=loadFailed;paintStatus()}
   }
 }
 
@@ -644,7 +658,7 @@ async function save(){
   saving=true;
   const name=await askConfirm(m,c,x,d);
   if(!name){saving=false;return false}
-  const btn=$("submit");btn.disabled=true;btn.textContent="Saving…";
+  const btn=$("submit");btn.disabled=true;btn.textContent="Saving…";setLocked(false,false,true);
   try{
     const notes=$("notes").value.trim();
     const sig=JSON.stringify([m,d,c,x,notes]);
@@ -666,7 +680,7 @@ async function save(){
     if(!IDLE_MS)$("who").value=""; // "ask every time": the next person types their own name
     return true;
   }catch(e){if(!e.pin)toast("Couldn't confirm the save. Check your connection and tap Save again.");return false}
-  finally{saving=false;btn.disabled=false;paintStatus()}
+  finally{saving=false;btn.disabled=false;setLocked(false,loadFailed,false);paintStatus()}
 }
 $("submit").onclick=save;
 
@@ -691,7 +705,7 @@ addEventListener("scroll",()=>{if(!spyRaf)spyRaf=requestAnimationFrame(()=>{spyR
 // ---------- staying up to date (store iPad is left open all day) ----------
 // version.json says which build is live. If it's newer, reload once nobody is mid-entry.
 // The ?v= in the address makes the iPad fetch the new page instead of its saved copy.
-const BUILD="2026-11-13.2";
+const BUILD="2026-12-03.1";
 async function checkUpdate(){
   try{
     const j=await (await fetch("version.json?t="+Date.now(),{cache:"no-store"})).json();
@@ -725,11 +739,11 @@ document.addEventListener("visibilitychange",()=>{
   // Left open on "today" and it's now a new day: move to the new day (asks first if anything's unsaved).
   if(followToday&&loadedDate!==t){$("date").value=t;$("date").dispatchEvent(new Event("change"));return}
   // Otherwise refresh, so numbers another device saved meanwhile show up. Never while someone is mid-entry.
-  if(!dirty)refreshItems().then(()=>loadDay(loadedDate));
+  if(!dirty)loadDay(loadedDate);
 });
 $("date").value=todayStr();
 setMode("produced");
-(async()=>{ if(pin.get()) await refreshItems(); loadDay($("date").value); })();
+loadDay($("date").value);
 checkUpdate();
 </script>
 </body>
